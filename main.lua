@@ -1,6 +1,9 @@
 local API_BASE = jarvis.telegram_api_base or "https://api.telegram.org"
 local MAX_VOICE_BYTES = 3500000
 local MAX_MSG_BYTES = 3900
+local BACKOFF_BASE_MS = 2000
+local BACKOFF_MAX_MS = 60000
+local MAX_RETRY_AFTER_S = 86400
 
 local poll_timer = nil
 local poll_gen = 0
@@ -49,16 +52,49 @@ local function tg_call(token, method, body, timeout_ms)
   end
   local ok_req, res = pcall(jarvis.fetch, api_url(token, method), opts)
   if not ok_req then
-    return nil, clean_err(res)
+    return nil, clean_err(res), { transport = true }
   end
+  local status = tonumber(res.status)
   local ok_dec, data = pcall(jarvis.json.decode, res.body)
   if not ok_dec or type(data) ~= "table" then
-    return nil, "HTTP " .. tostring(res.status) .. ": неверный JSON"
+    return nil, "HTTP " .. tostring(res.status) .. ": неверный JSON", { status = status }
   end
   if not res.ok or not data.ok then
-    return nil, tostring(data.description or ("Telegram HTTP " .. tostring(res.status)))
+    local retry_after = nil
+    if type(data.parameters) == "table" then
+      retry_after = tonumber(data.parameters.retry_after)
+    end
+    return nil, tostring(data.description or ("Telegram HTTP " .. tostring(res.status))), {
+      status = status,
+      error_code = tonumber(data.error_code),
+      retry_after = retry_after,
+    }
   end
   return data.result, nil
+end
+
+local function read_retry_after(meta, err_s)
+  local value = type(meta) == "table" and tonumber(meta.retry_after) or nil
+  if value == nil then
+    local err_low = string.lower(tostring(err_s or ""))
+    value = tonumber(string.match(err_low, "retry after (%d+)"))
+  end
+  if value == nil or value ~= value or value <= 0 then
+    return nil
+  end
+  return math.min(math.ceil(value), MAX_RETRY_AFTER_S)
+end
+
+local function failure_backoff_ms(streak, retry_after)
+  if retry_after ~= nil then
+    -- Wait exactly as long as Telegram asks, without the old 60-second cap.
+    return (retry_after + 1) * 1000
+  end
+  -- Exponential backoff with jitter for network errors and 5xx responses.
+  local exponent = math.max(0, math.min(5, streak - 1))
+  local base = math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ^ exponent))
+  local jittered = base * (0.8 + math.random() * 0.4)
+  return math.floor(math.min(BACKOFF_MAX_MS, jittered))
 end
 
 local function utf8_cut_point(s, max_bytes)
@@ -296,7 +332,7 @@ local function poll_once(my_gen)
     q = q .. "&offset=" .. tostring(saved_offset)
   end
 
-  local updates, err = tg_call(token, "getUpdates?" .. q, nil, (poll_timeout + 12) * 1000)
+  local updates, err, meta = tg_call(token, "getUpdates?" .. q, nil, (poll_timeout + 12) * 1000)
   if my_gen ~= poll_gen then
     return
   end
@@ -305,18 +341,19 @@ local function poll_once(my_gen)
     fail_streak = fail_streak + 1
     local err_s = clean_err(err)
     local err_low = string.lower(err_s)
-    local backoff = math.min(30, fail_streak * 3) * 1000
-    local retry_after = tonumber(string.match(err_low, "retry after (%d+)"))
-    if retry_after ~= nil then
-      backoff = math.max(backoff, math.min(60, retry_after + 1) * 1000)
-    end
+    local retry_after = read_retry_after(meta, err_s)
+    local backoff = failure_backoff_ms(fail_streak, retry_after)
     local scheduled = schedule_poll(backoff, my_gen)
     if not scheduled and (string.find(err_low, "остановлен", 1, true) or string.find(err_low, "прерван", 1, true)) then
       return
     end
-    if string.find(err_low, "unauthorized", 1, true) or string.find(err_low, "401", 1, true) then
+    local status_code = type(meta) == "table" and tonumber(meta.error_code or meta.status) or nil
+    if retry_after ~= nil or status_code == 429 or string.find(err_low, "too many requests", 1, true) then
+      local wait_hint = retry_after and (" — пауза " .. tostring(retry_after) .. " с") or ""
+      jarvis.status("Telegram ограничил частоту запросов (429)" .. wait_hint)
+    elseif status_code == 401 or string.find(err_low, "unauthorized", 1, true) or string.find(err_low, "401", 1, true) then
       jarvis.status("Неверный Bot Token (401 Unauthorized)")
-    elseif string.find(err_low, "conflict", 1, true) or string.find(err_low, "409", 1, true) then
+    elseif status_code == 409 or string.find(err_low, "conflict", 1, true) or string.find(err_low, "409", 1, true) then
       jarvis.status("Конфликт 409: токен уже запущен в другом месте")
     else
       jarvis.status("Нет связи с Telegram: " .. string.sub(err_s, 1, 110) .. " (проверьте VPN → Плагины)")

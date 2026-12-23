@@ -1,6 +1,6 @@
 # Telegram-бот
 
-**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v1.0.1
+**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v1.0.2
 
 Пишите или присылайте голосовые сообщения своему боту — Джарвис выполнит на колонке или ответит в чате.
 
